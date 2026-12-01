@@ -1,0 +1,437 @@
+#!/bin/sh
+# pardus-recovery - Pardus icin recovery bolumu ve geri yukleme noktasi araci
+# Lisans: GPL-3.0-or-later
+
+PR_LIBDIR="${PR_LIBDIR:-/usr/lib/pardus-recovery}"
+PR_SHARE="${PR_SHARE:-/usr/share/pardus-recovery}"
+PR_CONF_DIR="${PR_CONF_DIR:-/etc/pardus-recovery}"
+PR_STATE="${PR_STATE:-/var/lib/pardus-recovery}"
+PR_SELF="$0"
+
+# Ayar dosyasi once okunur; ortam degiskenleri kitapliktaki varsayilanlari belirler
+# shellcheck source=/dev/null
+[ -f "$PR_CONF_DIR/pardus-recovery.conf" ] && . "$PR_CONF_DIR/pardus-recovery.conf"
+# shellcheck source=/dev/null
+. "$PR_LIBDIR/prlib.sh" || exit 1
+
+usage() {
+cat <<EOF
+Pardus Recovery $PR_VERSION
+
+Kullanim: pardus-recovery <komut> [secenekler]
+
+Kurulum:
+  setup --disk /dev/sdX [--size 12G]   Diskteki bos alandan recovery bolumu olustur
+  setup --partition /dev/sdXN          Hazir (bos) bir bolumu recovery bolumu yap
+        [--skip-factory] [--no-timer] [--dry-run] [--yes]
+  rebuild                              Kurtarma cekirdegi/initrd'sini ve GRUB girdisini yenile
+  status                               Kurulum durumunu goster
+
+Geri yukleme noktalari:
+  create [-n AD] [--with-home]         Nokta olustur (--auto: otomatik tur)
+  list [--porcelain] [--cached]        Noktalari listele
+  verify [KIMLIK]                      SHA-256 listesiyle butunlugu dogrula
+  delete KIMLIK [--yes]                Noktayi sil
+  prune                                Saklama sinirini asan eski noktalari sil
+
+Geri donus:
+  reboot-to-recovery [--no-reboot]     Bir sonraki acilista kurtarma ortamini sec ve yeniden baslat
+  restore KIMLIK --target DIZIN        (Gelismis) Noktayi bir dizine geri yukle [--with-home] [--yes]
+  factory-reset --target DIZIN         (Gelismis) Fabrika imajini bir dizine yukle [--wipe-home] [--yes]
+
+Normal geri donus yolu: GRUB menusunden "Pardus Recovery" secmek ya da
+'sudo pardus-recovery reboot-to-recovery' calistirmaktir.
+EOF
+}
+
+need_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        pr_err "Bu komut yonetici yetkisi gerektirir: sudo pardus-recovery $PR_CMD"
+        exit 1
+    fi
+}
+require_configured() {
+    if [ ! -f "$PR_CONF_DIR/recovery.conf" ]; then
+        pr_err "Recovery bolumu kurulu degil. Once: sudo pardus-recovery setup --disk /dev/sdX"
+        return 1
+    fi
+}
+cleanup() { pr_unlock; pr_store_umount; }
+begin_store() {
+    pr_lock || exit 1
+    trap cleanup EXIT INT TERM
+    pr_store_mount || exit 1
+}
+confirm() { # $1 mesaj
+    [ "$ASSUME_YES" = 1 ] && return 0
+    printf '%s\nDevam etmek icin EVET yazin: ' "$1"
+    read -r _a
+    [ "$_a" = "EVET" ]
+}
+
+# ------------------------------------------------------------------ setup
+size_to_mib() {
+    case "$1" in
+        *[Gg]) echo $(( ${1%[Gg]} * 1024 )) ;;
+        *[Mm]) echo "${1%[Mm]}" ;;
+        *[!0-9]*) return 1 ;;
+        *) echo $(( $1 * 1024 )) ;;
+    esac
+}
+
+# Diskteki en buyuk bos bolgeyi bulur: "baslangic_MiB bitis_MiB"
+find_free_region() {
+    parted -m -s "$1" unit MiB print free 2>/dev/null | awk -F: -v need="$2" '
+        $5 ~ /^free/ {
+            s = $2; e = $3; sub(/MiB/, "", s); sub(/MiB/, "", e)
+            s = int(s + 0.999); e = int(e)
+            if (e - s > best) { best = e - s; bs = s; be = e }
+        }
+        END { if (best >= need) printf "%d %d\n", bs, be; else exit 1 }'
+}
+
+create_partition() { # $1 disk, $2 boyut MiB -> PR_NEWPART
+    _region=$(find_free_region "$1" "$2") || {
+        pr_err "$1 uzerinde $2 MiB'lik bos alan yok. GParted ile alan acin ya da kurulumda bos birakin."
+        return 1
+    }
+    _s=${_region% *}
+    _e=$((_s + $2))
+    _ptype=$(parted -m -s "$1" print 2>/dev/null | sed -n 2p | cut -d: -f6)
+    lsblk -nrpo NAME "$1" | sort > "$PR_RUN/parts.before"
+    case "$_ptype" in
+        gpt)   parted -s "$1" mkpart PARDUS_RECOVERY ext4 "${_s}MiB" "${_e}MiB" || return 1 ;;
+        msdos) parted -s "$1" mkpart primary ext4 "${_s}MiB" "${_e}MiB" || return 1 ;;
+        *) pr_err "Desteklenmeyen bolum tablosu: $_ptype"; return 1 ;;
+    esac
+    partprobe "$1" 2>/dev/null
+    command -v udevadm >/dev/null 2>&1 && udevadm settle
+    sleep 1
+    lsblk -nrpo NAME "$1" | sort > "$PR_RUN/parts.after"
+    PR_NEWPART=$(grep -vxFf "$PR_RUN/parts.before" "$PR_RUN/parts.after" | head -n 1)
+    [ -n "$PR_NEWPART" ] || { pr_err "Yeni bolum bulunamadi."; return 1; }
+}
+
+build_recovery_boot() {
+    _kver=$(uname -r)
+    if [ ! -f "/boot/vmlinuz-$_kver" ]; then
+        pr_err "/boot/vmlinuz-$_kver bulunamadi."
+        return 1
+    fi
+    mkdir -p "$PR_STORE/boot"
+    pr_msg "Kurtarma cekirdegi ve initramfs hazirlaniyor..."
+    cp "/boot/vmlinuz-$_kver" "$PR_STORE/boot/vmlinuz.new" || return 1
+    if ! mkinitramfs -d "$PR_SHARE/initramfs-tools" -o "$PR_STORE/boot/initrd.img.new" "$_kver"; then
+        pr_err "mkinitramfs basarisiz."
+        rm -f "$PR_STORE/boot/vmlinuz.new" "$PR_STORE/boot/initrd.img.new"
+        return 1
+    fi
+    mv "$PR_STORE/boot/vmlinuz.new" "$PR_STORE/boot/vmlinuz"
+    mv "$PR_STORE/boot/initrd.img.new" "$PR_STORE/boot/initrd.img"
+    return 0
+}
+
+install_grub_bits() {
+    mkdir -p /etc/default/grub.d
+    cat > /etc/default/grub.d/90-pardus-recovery.cfg <<EOF
+# Pardus Recovery tarafindan olusturuldu: menu gorunur kalsin, grub-reboot calissin
+GRUB_DEFAULT=saved
+GRUB_TIMEOUT_STYLE=menu
+GRUB_TIMEOUT=5
+EOF
+    if command -v update-grub >/dev/null 2>&1; then
+        update-grub || pr_warn "update-grub basarisiz; elle calistirin."
+    else
+        grub-mkconfig -o /boot/grub/grub.cfg || pr_warn "grub-mkconfig basarisiz."
+    fi
+}
+
+write_recovery_conf() { # $1 kok UUID
+    mkdir -p "$PR_CONF_DIR"
+    cat > "$PR_STORE/recovery.conf" <<EOF
+PR_RECOVERY_LABEL=$PR_LABEL
+PR_ROOT_UUID=$1
+PR_KERNEL_ARGS="loglevel=3"
+PR_CREATED="$(date '+%Y-%m-%d %H:%M:%S')"
+PR_KERNEL=$(uname -r)
+EOF
+    cp "$PR_STORE/recovery.conf" "$PR_CONF_DIR/recovery.conf"
+}
+
+cmd_setup() {
+    DISK=""; PART=""; SIZE="12G"; SKIPF=0; NOTIMER=0; DRY=0; ASSUME_YES=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --disk) DISK="$2"; shift 2 ;;
+            --partition) PART="$2"; shift 2 ;;
+            --size) SIZE="$2"; shift 2 ;;
+            --skip-factory) SKIPF=1; shift ;;
+            --no-timer) NOTIMER=1; shift ;;
+            --dry-run) DRY=1; shift ;;
+            --yes|-y) ASSUME_YES=1; shift ;;
+            *) pr_err "Bilinmeyen secenek: $1"; exit 2 ;;
+        esac
+    done
+    need_root
+    [ -n "$DISK" ] || [ -n "$PART" ] || { pr_err "--disk veya --partition verin."; exit 2; }
+    for t in rsync mksquashfs mkinitramfs parted mkfs.ext4 blkid findmnt lsblk; do
+        command -v "$t" >/dev/null 2>&1 || { pr_err "Gerekli arac eksik: $t"; exit 1; }
+    done
+    [ -f "$PR_CONF_DIR/recovery.conf" ] && { pr_err "Zaten kurulu. Yenilemek icin: pardus-recovery rebuild"; exit 1; }
+
+    ROOT_SRC=$(findmnt -no SOURCE /)
+    ROOT_FS=$(blkid -s TYPE -o value "$ROOT_SRC" 2>/dev/null)
+    ROOT_UUID=$(blkid -s UUID -o value "$ROOT_SRC" 2>/dev/null)
+    if [ "$ROOT_FS" != ext4 ] || [ -z "$ROOT_UUID" ]; then
+        pr_err "Kok dosya sistemi desteklenmiyor (bulunan: ${ROOT_FS:-bilinmiyor}, kaynak: $ROOT_SRC)."
+        pr_err "Su an yalniz sifrelenmemis, dogrudan ext4 kok desteklenir (LUKS/LVM/Btrfs kapsam disi)."
+        exit 1
+    fi
+
+    pr_msg "Kok bolum : $ROOT_SRC (ext4, UUID $ROOT_UUID)"
+    if [ -n "$DISK" ]; then
+        MIB=$(size_to_mib "$SIZE") || { pr_err "Gecersiz boyut: $SIZE"; exit 2; }
+        pr_msg "Plan      : $DISK uzerindeki bos alandan $MIB MiB'lik '$PR_LABEL' bolumu olusturulacak"
+        REGION=$(find_free_region "$DISK" "$MIB") || {
+            pr_err "$DISK uzerinde $MIB MiB bos alan yok."; exit 1; }
+        pr_msg "Bos alan  : ${REGION% *} MiB - ${REGION#* } MiB"
+    else
+        [ -b "$PART" ] || { pr_err "$PART bir blok aygiti degil."; exit 1; }
+        [ "$PART" != "$ROOT_SRC" ] || { pr_err "Kok bolum recovery bolumu olamaz."; exit 1; }
+        pr_mounted "$PART" && { pr_err "$PART su an bagli."; exit 1; }
+        pr_msg "Plan      : $PART bicimlendirilecek ve '$PR_LABEL' bolumu olacak (ICERIGI SILINIR)"
+    fi
+    if [ "$DRY" = 1 ]; then pr_msg "(--dry-run: degisiklik yapilmadi)"; exit 0; fi
+    confirm "Disk bolumleri degistirilecek. Onemli verilerin yedegi alindi mi?" || { pr_msg "Iptal edildi."; exit 1; }
+
+    pr_lock || exit 1
+    trap cleanup EXIT INT TERM
+    if [ -n "$DISK" ]; then create_partition "$DISK" "$MIB" || exit 1; PART="$PR_NEWPART"; fi
+    pr_msg "Bolum: $PART -> ext4 ($PR_LABEL)"
+    mkfs.ext4 -F -q -m 0 -L "$PR_LABEL" "$PART" || { pr_err "mkfs.ext4 basarisiz."; exit 1; }
+    command -v udevadm >/dev/null 2>&1 && udevadm settle
+    pr_store_mount || exit 1
+
+    write_recovery_conf "$ROOT_UUID"
+    build_recovery_boot || exit 1
+    install_grub_bits
+    if [ "$SKIPF" = 0 ]; then pr_factory_create || exit 1; else pr_warn "Fabrika imaji atlandi."; fi
+    pr_snapshot_create "Ilk durum (kurulum sonrasi)" initial no || exit 1
+    pr_index_update
+    if [ "$NOTIMER" = 0 ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl enable --now pardus-recovery-auto.timer 2>/dev/null && pr_msg "Haftalik otomatik nokta etkinlestirildi."
+    fi
+    pr_msg ""
+    pr_msg "Kurulum tamamlandi. Yeniden baslarken GRUB menusunde 'Pardus Recovery' girdisi gorunecek."
+}
+
+cmd_rebuild() {
+    need_root; require_configured || exit 1
+    begin_store
+    # shellcheck source=/dev/null
+    . "$PR_STORE/recovery.conf"
+    build_recovery_boot || exit 1
+    cp "$PR_CONF_DIR/recovery.conf" "$PR_CONF_DIR/recovery.conf.bak" 2>/dev/null
+    sed -i "s/^PR_KERNEL=.*/PR_KERNEL=$(uname -r)/" "$PR_STORE/recovery.conf"
+    cp "$PR_STORE/recovery.conf" "$PR_CONF_DIR/recovery.conf"
+    install_grub_bits
+}
+
+# ----------------------------------------------------------------- status
+cmd_status() {
+    pr_msg "Pardus Recovery $PR_VERSION"
+    if [ -f "$PR_CONF_DIR/recovery.conf" ]; then pr_msg "Kurulum        : evet"; else pr_msg "Kurulum        : hayir (setup gerekli)"; fi
+    _dev=$(blkid -L "$PR_LABEL" 2>/dev/null)
+    [ -z "$_dev" ] && [ -e "/dev/disk/by-label/$PR_LABEL" ] && _dev=$(readlink -f "/dev/disk/by-label/$PR_LABEL")
+    if [ -n "$_dev" ]; then
+        pr_msg "Recovery bolumu: $_dev ($(lsblk -ndo SIZE "$_dev" 2>/dev/null))"
+    else
+        pr_msg "Recovery bolumu: bulunamadi"
+    fi
+    if [ -f "$PR_INDEX" ]; then
+        pr_msg "Nokta sayisi   : $(wc -l < "$PR_INDEX") (onbellekten)"
+        pr_msg "Son nokta      : $(tail -n 1 "$PR_INDEX" | cut -f3,4)"
+    fi
+}
+
+# ----------------------------------------------------------------- create
+cmd_create() {
+    NAME=""; TYPE=manual; HOME_INC=no; QUIET=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -n|--name) NAME="$2"; shift 2 ;;
+            --auto) TYPE=auto; shift ;;
+            --with-home) HOME_INC=yes; shift ;;
+            -q|--quiet) QUIET=1; shift ;;
+            *) pr_err "Bilinmeyen secenek: $1"; exit 2 ;;
+        esac
+    done
+    need_root; require_configured || exit 1
+    [ "$QUIET" = 1 ] && exec >/dev/null
+    if [ -z "$NAME" ]; then
+        if [ "$TYPE" = auto ]; then NAME="Otomatik nokta"; else NAME="Elle olusturulan nokta"; fi
+    fi
+    if [ "$HOME_INC" = yes ] && pr_mounted /home; then
+        pr_warn "/home ayri bolumde; --with-home bu bolumu kapsamaz."
+    fi
+    begin_store
+    pr_snapshot_create "$NAME" "$TYPE" "$HOME_INC" || exit 1
+    pr_prune
+    pr_index_update
+}
+
+# Apt oncesi kancasi: asla apt'yi engellemez
+cmd_auto() {
+    [ -f "$PR_CONF_DIR/recovery.conf" ] || exit 0
+    [ "$(id -u)" -eq 0 ] || exit 0
+    mkdir -p "$PR_STATE"
+    _now=$(date +%s)
+    _last=$(cat "$PR_STATE/last-auto" 2>/dev/null || echo 0)
+    _min=$(( ${PR_AUTO_MIN_INTERVAL:-360} * 60 ))
+    [ $((_now - _last)) -ge "$_min" ] || exit 0
+    if "$PR_SELF" create --auto --quiet -n "apt islemi oncesi (otomatik)"; then
+        echo "$_now" > "$PR_STATE/last-auto"
+    fi
+    exit 0
+}
+
+# ------------------------------------------------------------------- list
+cmd_list() {
+    PORC=0; CACHED=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --porcelain) PORC=1; shift ;;
+            --cached) CACHED=1; shift ;;
+            *) pr_err "Bilinmeyen secenek: $1"; exit 2 ;;
+        esac
+    done
+    if [ "$CACHED" = 1 ]; then
+        [ -f "$PR_INDEX" ] && _data=$(cat "$PR_INDEX") || _data=""
+    else
+        need_root; require_configured || exit 1
+        begin_store
+        pr_index_update
+        _data=$(pr_snapshot_list)
+    fi
+    if [ "$PORC" = 1 ]; then
+        [ -n "$_data" ] && printf '%s\n' "$_data"
+        return 0
+    fi
+    printf '%-16s %-8s %-19s %-9s %-6s %s\n' KIMLIK TUR TARIH EK_MiB SURE AD
+    [ -n "$_data" ] || return 0
+    printf '%s\n' "$_data" | while IFS="$PR_TAB" read -r _id _ty _dt _nm _k _i _d _h; do
+        case "$_i" in ''|-|*[!0-9]*) _mb='-' ;; *) _mb=$((_i / 1024)) ;; esac
+        printf '%-16s %-8s %-19s %-9s %-6s %s\n' "$_id" "$_ty" "$_dt" "$_mb" "${_d}s" "$_nm"
+    done
+}
+
+cmd_verify() {
+    need_root; require_configured || exit 1
+    begin_store
+    _id="${1:-$(pr_latest_id)}"
+    [ -n "$_id" ] || { pr_err "Dogrulanacak nokta yok."; exit 1; }
+    pr_snapshot_verify "$_id"
+    exit $?
+}
+
+cmd_delete() {
+    ASSUME_YES=0; _id=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --yes|-y) ASSUME_YES=1; shift ;;
+            *) _id="$1"; shift ;;
+        esac
+    done
+    [ -n "$_id" ] || { pr_err "Kimlik verin."; exit 2; }
+    need_root; require_configured || exit 1
+    begin_store
+    confirm "$_id noktasi silinecek." || { pr_msg "Iptal edildi."; exit 1; }
+    pr_snapshot_delete "$_id" || exit 1
+    pr_index_update
+    pr_msg "Silindi: $_id"
+}
+
+cmd_prune() {
+    need_root; require_configured || exit 1
+    begin_store
+    pr_prune
+    pr_index_update
+}
+
+# ---------------------------------------------------- gelismis geri donusler
+cmd_restore() {
+    _id=""; TARGET=""; WH=no; ASSUME_YES=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --target) TARGET="$2"; shift 2 ;;
+            --with-home) WH=yes; shift ;;
+            --yes|-y) ASSUME_YES=1; shift ;;
+            *) _id="$1"; shift ;;
+        esac
+    done
+    need_root
+    if [ -z "$TARGET" ]; then
+        pr_err "Calisan sistem uzerine dogrudan geri yukleme yapilmaz (tutarsizlik riski)."
+        pr_err "GRUB'dan 'Pardus Recovery' secin veya: sudo pardus-recovery reboot-to-recovery"
+        exit 1
+    fi
+    [ -n "$_id" ] || { pr_err "Kimlik verin."; exit 2; }
+    begin_store
+    confirm "$_id noktasi $TARGET dizinine geri yuklenecek." || { pr_msg "Iptal edildi."; exit 1; }
+    pr_snapshot_restore "$_id" "$TARGET" "$WH"
+}
+
+cmd_factory() {
+    TARGET=""; WH=no; ASSUME_YES=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --target) TARGET="$2"; shift 2 ;;
+            --wipe-home) WH=yes; shift ;;
+            --yes|-y) ASSUME_YES=1; shift ;;
+            *) pr_err "Bilinmeyen secenek: $1"; exit 2 ;;
+        esac
+    done
+    need_root
+    if [ -z "$TARGET" ]; then
+        pr_err "Fabrika sifirlama yalnizca kurtarma ortamindan yapilir."
+        pr_err "GRUB'dan 'Pardus Recovery' secin veya: sudo pardus-recovery reboot-to-recovery"
+        exit 1
+    fi
+    begin_store
+    confirm "Fabrika imaji $TARGET dizinine yuklenecek." || { pr_msg "Iptal edildi."; exit 1; }
+    pr_factory_reset "$TARGET" "$WH"
+}
+
+cmd_reboot_to_recovery() {
+    NOREBOOT=0
+    [ "$1" = "--no-reboot" ] && NOREBOOT=1
+    need_root; require_configured || exit 1
+    command -v grub-reboot >/dev/null 2>&1 || { pr_err "grub-reboot bulunamadi."; exit 1; }
+    if ! grub-reboot pardus-recovery; then
+        pr_err "grub-reboot basarisiz. Elle yeniden baslatip GRUB'dan 'Pardus Recovery' secin."
+        exit 1
+    fi
+    pr_msg "Bir sonraki acilis kurtarma ortaminda olacak."
+    if [ "$NOREBOOT" = 0 ]; then systemctl reboot || reboot; fi
+}
+
+# ---------------------------------------------------------------- dagitim
+PR_CMD="${1:-help}"
+[ $# -gt 0 ] && shift
+case "$PR_CMD" in
+    setup) cmd_setup "$@" ;;
+    rebuild) cmd_rebuild ;;
+    status) cmd_status ;;
+    create) cmd_create "$@" ;;
+    auto-snapshot) cmd_auto ;;
+    list) cmd_list "$@" ;;
+    verify) cmd_verify "$@" ;;
+    delete) cmd_delete "$@" ;;
+    prune) cmd_prune ;;
+    restore) cmd_restore "$@" ;;
+    factory-reset) cmd_factory "$@" ;;
+    reboot-to-recovery) cmd_reboot_to_recovery "$@" ;;
+    version|--version) pr_msg "pardus-recovery $PR_VERSION" ;;
+    help|-h|--help) usage ;;
+    *) pr_err "Bilinmeyen komut: $PR_CMD"; usage; exit 2 ;;
+esac

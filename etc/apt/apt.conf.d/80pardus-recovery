@@ -1,0 +1,3 @@
+// Paket islemlerinden once otomatik geri yukleme noktasi (kurulu degilse bir sey yapmaz).
+// Hata olsa bile apt islemini engellemez.
+DPkg::Pre-Invoke { "[ ! -x /usr/bin/pardus-recovery ] || /usr/bin/pardus-recovery auto-snapshot || true"; };

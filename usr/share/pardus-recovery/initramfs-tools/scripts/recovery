@@ -1,0 +1,12 @@
+# initramfs-tools boot betigi: cekirdek komut satirinda boot=recovery verildiginde
+# kok dosya sistemini baglamak yerine kurtarma menusunu calistirir.
+mountroot()
+{
+    exec </dev/console >/dev/console 2>&1
+    export TERM=linux
+    command -v wait_for_udev >/dev/null 2>&1 && wait_for_udev 10
+    /bin/sh /usr/lib/pardus-recovery/recovery-env.sh
+    # menuden donulduyse guvenli sekilde yeniden baslat
+    sync
+    reboot -f
+}

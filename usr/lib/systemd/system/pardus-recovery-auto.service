@@ -1,0 +1,9 @@
+[Unit]
+Description=Pardus Recovery otomatik geri yukleme noktasi
+ConditionPathExists=/etc/pardus-recovery/recovery.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/pardus-recovery create --auto --quiet -n "Zamanlanmis nokta"
+Nice=10
+IOSchedulingClass=idle

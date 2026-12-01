@@ -1,0 +1,7 @@
+# Kurtarma ortaminda gereken cekirdek modulleri
+loop
+squashfs
+ext4
+vfat
+nls_cp437
+nls_ascii

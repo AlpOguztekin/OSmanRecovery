@@ -1,0 +1,247 @@
+#!/usr/bin/python3
+# Pardus Recovery - GTK4 yonetim arayuzu
+# Listeleme icin onbellek dosyasi okunur (root gerekmez); degistiren islemler pkexec ile calisir.
+import os
+import subprocess
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import GLib, Gtk  # noqa: E402
+
+CLI = os.environ.get("PR_CLI", "/usr/bin/pardus-recovery")
+INDEX = os.environ.get("PR_INDEX", "/var/lib/pardus-recovery/index.tsv")
+CONF = os.environ.get("PR_RECOVERY_CONF", "/etc/pardus-recovery/recovery.conf")
+TYPES = {"initial": "İlk durum", "manual": "Elle", "auto": "Otomatik"}
+
+
+def read_index(path=INDEX):
+    """index.tsv -> [dict]. Alanlar: kimlik, tur, tarih, ad, cekirdek, ek_kib, sure, home."""
+    rows = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                p = line.rstrip("\n").split("\t")
+                if len(p) < 8:
+                    continue
+                p = ["" if x == "-" else x for x in p]
+                rows.append(dict(id=p[0], type=p[1], date=p[2], name=p[3],
+                                 kernel=p[4], inc_kb=p[5], dur=p[6], home=p[7]))
+    except OSError:
+        pass
+    return rows[::-1]  # en yeni üstte
+
+
+def fmt_size(kb):
+    try:
+        mb = int(kb) / 1024
+    except ValueError:
+        return "?"
+    return f"{mb / 1024:.1f} GiB" if mb >= 1024 else f"{mb:.0f} MiB"
+
+
+def run_cli(args, on_done):
+    """CLI'yi pkexec ile arka planda çalıştır; bitince on_done(ok, çıktı) ana iş parçacığında çağrılır."""
+    def worker():
+        try:
+            p = subprocess.run(["pkexec", CLI] + args, capture_output=True, text=True)
+            ok, out = p.returncode == 0, (p.stdout + p.stderr).strip()
+        except OSError as exc:
+            ok, out = False, str(exc)
+        GLib.idle_add(lambda: on_done(ok, out) or False)
+    threading.Thread(target=worker, daemon=True).start()
+
+
+class RecoveryWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Pardus Recovery", default_width=760, default_height=520)
+        self.rows = []
+        self.busy = False
+
+        header = Gtk.HeaderBar()
+        self.set_titlebar(header)
+        self.btn_create = Gtk.Button(label="Nokta Oluştur")
+        self.btn_create.add_css_class("suggested-action")
+        self.btn_create.connect("clicked", self.on_create)
+        self.btn_refresh = Gtk.Button(label="Yenile")
+        self.btn_refresh.connect("clicked", self.on_refresh)
+        header.pack_start(self.btn_create)
+        header.pack_end(self.btn_refresh)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                      margin_top=10, margin_bottom=10, margin_start=10, margin_end=10)
+        self.set_child(box)
+
+        self.info = Gtk.Label(xalign=0, wrap=True)
+        box.append(self.info)
+
+        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.listbox.add_css_class("boxed-list")
+        self.listbox.connect("row-selected", lambda *_: self.update_buttons())
+        scroll = Gtk.ScrolledWindow(vexpand=True)
+        scroll.set_child(self.listbox)
+        box.append(scroll)
+
+        actions = Gtk.Box(spacing=8)
+        self.btn_verify = Gtk.Button(label="Doğrula")
+        self.btn_verify.connect("clicked", self.on_verify)
+        self.btn_delete = Gtk.Button(label="Sil")
+        self.btn_delete.add_css_class("destructive-action")
+        self.btn_delete.connect("clicked", self.on_delete)
+        self.btn_restore = Gtk.Button(label="Geri Dön / Fabrika Ayarları (Kurtarma Ortamı)…")
+        self.btn_restore.connect("clicked", self.on_recovery)
+        for b in (self.btn_verify, self.btn_delete):
+            actions.append(b)
+        self.btn_restore.set_hexpand(True)
+        self.btn_restore.set_halign(Gtk.Align.END)
+        actions.append(self.btn_restore)
+        box.append(actions)
+
+        self.status = Gtk.Label(xalign=0)
+        self.spinner = Gtk.Spinner()
+        sb = Gtk.Box(spacing=6)
+        sb.append(self.spinner)
+        sb.append(self.status)
+        box.append(sb)
+
+        self.reload()
+
+    # ---- yardımcılar
+    def configured(self):
+        return os.path.exists(CONF)
+
+    def selected(self):
+        row = self.listbox.get_selected_row()
+        return self.rows[row.get_index()] if row is not None else None
+
+    def update_buttons(self):
+        ok = self.configured() and not self.busy
+        sel = self.selected() is not None
+        self.btn_create.set_sensitive(ok)
+        self.btn_refresh.set_sensitive(self.configured() and not self.busy)
+        self.btn_verify.set_sensitive(ok and sel)
+        self.btn_delete.set_sensitive(ok and sel)
+        self.btn_restore.set_sensitive(ok)
+
+    def set_busy(self, busy, text=""):
+        self.busy = busy
+        self.spinner.start() if busy else self.spinner.stop()
+        self.status.set_text(text)
+        self.update_buttons()
+
+    def reload(self):
+        child = self.listbox.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.listbox.remove(child)
+            child = nxt
+        self.rows = read_index()
+        if not self.configured():
+            self.info.set_markup("<b>Recovery bölümü kurulu değil.</b> Terminalde "
+                                 "<tt>sudo pardus-recovery setup --disk /dev/sdX</tt> çalıştırın.")
+        else:
+            self.info.set_text(f"{len(self.rows)} geri yükleme noktası. Geri dönmek için kurtarma ortamına "
+                               "geçilir; /home varsayılan olarak korunur.")
+        for r in self.rows:
+            name = GLib.markup_escape_text(r["name"] or r["id"])
+            sub = GLib.markup_escape_text(
+                f'{r["date"]} · {TYPES.get(r["type"], r["type"])} · ek {fmt_size(r["inc_kb"])} · {r["dur"]} sn')
+            lab = Gtk.Label(xalign=0, margin_top=6, margin_bottom=6, margin_start=10, margin_end=10)
+            lab.set_markup(f"<b>{name}</b>\n<small>{sub}</small>")
+            self.listbox.append(lab)
+        self.update_buttons()
+
+    def message(self, title, detail, on_ok=None, confirm=False):
+        dlg = Gtk.AlertDialog()
+        dlg.set_message(title)
+        dlg.set_detail(detail)
+        if confirm:
+            dlg.set_buttons(["İptal", "Devam"])
+            dlg.set_cancel_button(0)
+            dlg.set_default_button(0)
+
+            def done(d, res):
+                try:
+                    if d.choose_finish(res) == 1 and on_ok:
+                        on_ok()
+                except GLib.Error:
+                    pass
+            dlg.choose(self, None, done)
+        else:
+            dlg.set_buttons(["Tamam"])
+            dlg.show(self)
+
+    def ask_name(self, callback):
+        win = Gtk.Window(title="Nokta adı", transient_for=self, modal=True, default_width=360)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10,
+                      margin_top=12, margin_bottom=12, margin_start=12, margin_end=12)
+        entry = Gtk.Entry(placeholder_text="Örn. Sürücü güncellemesi öncesi")
+        ok = Gtk.Button(label="Oluştur")
+        ok.add_css_class("suggested-action")
+
+        def go(*_):
+            win.close()
+            callback(entry.get_text().strip())
+        ok.connect("clicked", go)
+        entry.connect("activate", go)
+        box.append(entry)
+        box.append(ok)
+        win.set_child(box)
+        win.present()
+
+    # ---- eylemler
+    def on_refresh(self, _b):
+        self.set_busy(True, "Liste yenileniyor…")
+        run_cli(["list", "--porcelain"], lambda ok, out: (self.set_busy(False, "" if ok else out), self.reload()))
+
+    def on_create(self, _b):
+        def go(name):
+            args = ["create"] + (["-n", name] if name else [])
+            self.set_busy(True, "Geri yükleme noktası oluşturuluyor… (birkaç dakika sürebilir)")
+            run_cli(args, lambda ok, out: (self.set_busy(False, "Nokta oluşturuldu." if ok else "Hata: " + out[-300:]),
+                                           self.reload()))
+        self.ask_name(go)
+
+    def on_verify(self, _b):
+        r = self.selected()
+        if not r:
+            return
+        self.set_busy(True, "Doğrulanıyor…")
+        run_cli(["verify", r["id"]],
+                lambda ok, out: self.set_busy(False, "Doğrulama başarılı." if ok else "Doğrulama başarısız: " + out[-300:]))
+
+    def on_delete(self, _b):
+        r = self.selected()
+        if not r:
+            return
+
+        def go():
+            self.set_busy(True, "Siliniyor…")
+            run_cli(["delete", r["id"], "--yes"],
+                    lambda ok, out: (self.set_busy(False, "Silindi." if ok else "Hata: " + out[-300:]), self.reload()))
+        self.message("Nokta silinsin mi?", f'{r["name"]} ({r["date"]}) kalıcı olarak silinecek.', go, confirm=True)
+
+    def on_recovery(self, _b):
+        def go():
+            self.set_busy(True, "Kurtarma ortamına geçiliyor…")
+
+            def done(ok, out):
+                self.set_busy(False, "" if ok else "Hata: " + out[-300:])
+            run_cli(["reboot-to-recovery"], done)
+        self.message("Kurtarma ortamında yeniden başlatılsın mı?",
+                     "Bilgisayar yeniden başlayacak ve kurtarma menüsü açılacak. Kaydedilmemiş işlerinizi kaydedin.\n"
+                     "Geri yükleme veya fabrika ayarlarına dönüş orada yapılır.", go, confirm=True)
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.pardus.Recovery")
+
+    def do_activate(self):
+        win = self.props.active_window or RecoveryWindow(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    raise SystemExit(App().run(None))

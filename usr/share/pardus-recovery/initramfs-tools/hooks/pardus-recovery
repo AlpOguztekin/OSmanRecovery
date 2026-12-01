@@ -1,0 +1,22 @@
+#!/bin/sh
+# initramfs-tools hook: kurtarma ortami icin gerekli ikilileri ve betikleri ekler.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+
+# shellcheck source=/dev/null
+. /usr/share/initramfs-tools/hook-functions
+
+manual_add_modules loop squashfs ext4 vfat nls_cp437 nls_ascii
+
+for bin in rsync blkid e2fsck sha256sum find xargs du chroot udevadm; do
+    path=$(command -v "$bin" 2>/dev/null)
+    [ -n "$path" ] && copy_exec "$path"
+done
+
+mkdir -p "${DESTDIR}/usr/lib/pardus-recovery" "${DESTDIR}/etc/pardus-recovery"
+cp /usr/lib/pardus-recovery/prlib.sh /usr/lib/pardus-recovery/recovery-env.sh \
+   "${DESTDIR}/usr/lib/pardus-recovery/"
+chmod 755 "${DESTDIR}/usr/lib/pardus-recovery/recovery-env.sh"
+cp /etc/pardus-recovery/excludes.conf "${DESTDIR}/etc/pardus-recovery/excludes.conf"
+exit 0

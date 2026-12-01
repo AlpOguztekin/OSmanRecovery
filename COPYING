@@ -1,0 +1,11 @@
+Pardus Recovery - Copyright (C) 2026 BIL461 proje grubu
+
+Bu program ozgur yazilimdir; Free Software Foundation tarafindan yayimlanan
+GNU Genel Kamu Lisansi'nin 3. surumu ya da (istege bagli) daha sonraki bir
+surumu kosullari altinda dagitabilir ve/veya degistirebilirsiniz.
+
+Program yararli olmasi umuduyla dagitilmaktadir, ANCAK HICBIR GARANTISI YOKTUR.
+Ayrintilar icin <https://www.gnu.org/licenses/gpl-3.0.html> adresine bakin.
+
+Not: Hicbir mevcut projenin kodu aynen alinmamistir; rsync, squashfs-tools,
+GRUB, initramfs-tools ve GTK4 harici arac/kutuphane olarak kullanilir.

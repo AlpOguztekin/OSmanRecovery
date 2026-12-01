@@ -1,0 +1,22 @@
+#!/bin/sh
+# /etc/grub.d/40_pardus_recovery - GRUB menusune "Pardus Recovery" girdisi ekler.
+# Recovery kurulu degilse hicbir sey uretmez.
+CONF=/etc/pardus-recovery/recovery.conf
+[ -f "$CONF" ] || exit 0
+# shellcheck source=/dev/null
+. "$CONF"
+: "${PR_RECOVERY_LABEL:=PARDUS_RECOVERY}"
+: "${PR_KERNEL_ARGS:=loglevel=3}"
+
+cat <<GRUBEOF
+menuentry "Pardus Recovery (Kurtarma Ortami)" --class pardus --class recovery --class os \$menuentry_id_option 'pardus-recovery' {
+    insmod part_gpt
+    insmod part_msdos
+    insmod ext2
+    search --no-floppy --label --set=root ${PR_RECOVERY_LABEL}
+    echo 'Kurtarma cekirdegi yukleniyor...'
+    linux /boot/vmlinuz boot=recovery ${PR_KERNEL_ARGS}
+    echo 'Kurtarma initramfs yukleniyor...'
+    initrd /boot/initrd.img
+}
+GRUBEOF

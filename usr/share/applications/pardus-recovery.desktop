@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Pardus Recovery
+Name[tr]=Pardus Kurtarma
+Comment=Geri yükleme noktaları ve sistem kurtarma
+Exec=pardus-recovery-gui
+Icon=document-revert
+Terminal=false
+Categories=System;Settings;GTK;
