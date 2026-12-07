@@ -35,8 +35,8 @@ fabrika imajını (squashfs) alır → ilk geri yükleme noktasını oluşturur 
 ```bash
 sudo pardus-recovery create -n "Sürücü güncellemesi öncesi"   # nokta oluştur
 sudo pardus-recovery list                                      # listele
-sudo pardus-recovery verify 20261125-103000                    # bütünlük doğrula
-sudo pardus-recovery delete 20261125-103000
+sudo pardus-recovery verify YYYYMMDD-HHMMSS                    # bütünlük doğrula (Yıl, Ay, Gün-Saat, Dakika, Saniye)
+sudo pardus-recovery delete YYYYMMDD-HHMMSS
 sudo pardus-recovery reboot-to-recovery                        # kurtarma ortamında yeniden başlat
 pardus-recovery-gui                                            # GTK4 arayüz
 ```
