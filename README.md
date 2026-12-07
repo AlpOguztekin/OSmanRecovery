@@ -17,6 +17,8 @@ diskte ayrılmamış ~12 GB boş alan (veya önceden hazırlanmış boş bir bö
 Kapsam dışı: LUKS, LVM, Btrfs kök, kök bölümü küçültme.
 
 ## Kurulum
+Proje Virtual Box'da kurulurken "Grafik Arayüz İle Kurulum" seçilip diskin ![alt text](image.png)
+görseldeki gibi parçalanması gerekmektedir. (Proje sadece belirtilen alnlar ile test edilmiştir.)
 ```bash
 sh build-deb.sh                        # dist/pardus-recovery_0.1.0_all.deb
 sudo apt install ./dist/pardus-recovery_0.1.0_all.deb
