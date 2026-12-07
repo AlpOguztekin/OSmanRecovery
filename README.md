@@ -41,7 +41,9 @@ sudo pardus-recovery reboot-to-recovery                        # kurtarma ortam�
 pardus-recovery-gui                                            # GTK4 arayüz
 ```
 **Geri dönüş:** sistem bozulduysa açılışta GRUB'dan *Pardus Recovery* seçin → menüden
-1) geri yükleme noktası, 2) fabrika ayarları (kişisel dosyaları koru), 3) fabrika ayarları (her şeyi sil).
+1) geri yükleme noktası,
+2) fabrika ayarları (kişisel dosyaları koru),
+3) fabrika ayarları (her şeyi sil).
 
 `apt` işlemlerinden önce otomatik nokta alınır (en az 6 saat arayla; `PR_AUTO_MIN_INTERVAL`).
 Ayarlar: `/etc/pardus-recovery/pardus-recovery.conf`, dışlama listesi: `/etc/pardus-recovery/excludes.conf`
