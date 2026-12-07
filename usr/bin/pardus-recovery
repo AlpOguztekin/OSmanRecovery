@@ -151,7 +151,7 @@ write_recovery_conf() { # $1 kok UUID
     cat > "$PR_STORE/recovery.conf" <<EOF
 PR_RECOVERY_LABEL=$PR_LABEL
 PR_ROOT_UUID=$1
-PR_KERNEL_ARGS="loglevel=3"
+PR_KERNEL_ARGS="loglevel=3 nosplash plymouth.enable=0"
 PR_CREATED="$(date '+%Y-%m-%d %H:%M:%S')"
 PR_KERNEL=$(uname -r)
 EOF

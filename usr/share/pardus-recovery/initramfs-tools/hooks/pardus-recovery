@@ -9,7 +9,7 @@ case "$1" in prereqs) prereqs; exit 0 ;; esac
 
 manual_add_modules loop squashfs ext4 vfat nls_cp437 nls_ascii
 
-for bin in rsync blkid e2fsck sha256sum find xargs du chroot udevadm; do
+for bin in rsync blkid e2fsck sha256sum find xargs du chroot udevadm stty setsid chvt; do
     path=$(command -v "$bin" 2>/dev/null)
     [ -n "$path" ] && copy_exec "$path"
 done

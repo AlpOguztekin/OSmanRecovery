@@ -1,11 +1,52 @@
 # initramfs-tools boot betigi: cekirdek komut satirinda boot=recovery verildiginde
 # kok dosya sistemini baglamak yerine kurtarma menusunu calistirir.
+
+mount_top()      { :; }
+mount_premount() { :; }
+mount_bottom()   { :; }
+
 mountroot()
 {
-    exec </dev/console >/dev/console 2>&1
-    export TERM=linux
+    if command -v plymouth >/dev/null 2>&1; then
+        plymouth quit >/dev/null 2>&1 || true
+    fi
+
     command -v wait_for_udev >/dev/null 2>&1 && wait_for_udev 10
-    /bin/sh /usr/lib/pardus-recovery/recovery-env.sh
+
+    _con=""
+    if [ -r /proc/consoles ]; then
+        while IFS=' ' read -r _dev _rest; do
+            [ -n "$_dev" ] || continue
+            [ -z "$_con" ] && _con="$_dev"
+            case "$_rest" in
+                *"("*C*")"* ) _con="$_dev"; break ;;
+            esac
+        done < /proc/consoles
+    fi
+    if [ "$_con" = "tty0" ] || [ -z "$_con" ]; then
+        _con="tty1"
+    fi
+    if [ "$_con" = "tty1" ] && command -v chvt >/dev/null 2>&1; then
+        chvt 1 >/dev/null 2>&1 || true
+    fi
+    _tty="/dev/$_con"
+    [ -c "$_tty" ] || _tty="/dev/console"
+
+    export TERM=linux
+    _run='stty sane 2>/dev/null; stty echo echoe echok icanon icrnl 2>/dev/null; exec /bin/sh /usr/lib/pardus-recovery/recovery-env.sh'
+    if command -v setsid >/dev/null 2>&1; then
+        if setsid -w true >/dev/null 2>&1; then
+            setsid -w /bin/sh -c "exec <>\"$_tty\" 1>&0 2>&1; $_run"
+        else
+            setsid /bin/sh -c "exec <>\"$_tty\" 1>&0 2>&1; $_run"
+        fi
+    else
+        exec <>"$_tty" 1>&0 2>&1
+        stty sane 2>/dev/null || true
+        stty echo echoe echok icanon icrnl 2>/dev/null || true
+        /bin/sh /usr/lib/pardus-recovery/recovery-env.sh
+    fi
+
     # menuden donulduyse guvenli sekilde yeniden baslat
     sync
     reboot -f

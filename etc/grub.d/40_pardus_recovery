@@ -7,6 +7,8 @@ CONF=/etc/pardus-recovery/recovery.conf
 . "$CONF"
 : "${PR_RECOVERY_LABEL:=PARDUS_RECOVERY}"
 : "${PR_KERNEL_ARGS:=loglevel=3}"
+case " $PR_KERNEL_ARGS " in *" nosplash "*) ;; *) PR_KERNEL_ARGS="$PR_KERNEL_ARGS nosplash" ;; esac
+case " $PR_KERNEL_ARGS " in *" plymouth.enable="*) ;; *) PR_KERNEL_ARGS="$PR_KERNEL_ARGS plymouth.enable=0" ;; esac
 
 cat <<GRUBEOF
 menuentry "Pardus Recovery (Kurtarma Ortami)" --class pardus --class recovery --class os \$menuentry_id_option 'pardus-recovery' {

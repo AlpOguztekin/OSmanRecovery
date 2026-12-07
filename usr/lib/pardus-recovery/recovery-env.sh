@@ -11,11 +11,18 @@ export PR_RUN PR_INDEX
 TARGET="${PR_TARGET:-/target}"
 TARGET_OK=0
 
+tty_sane() {
+    if [ -t 0 ] && command -v stty >/dev/null 2>&1; then
+        stty echo echoe echok icanon icrnl 2>/dev/null || true
+    fi
+}
 say()   { printf '%s\n' "$*"; }
-pause() { printf '\nDevam etmek icin Enter tusuna basin...'; read -r _x; }
-confirm_yes() { printf '%s\nOnaylamak icin EVET yazin: ' "$1"; read -r _a; [ "$_a" = "EVET" ]; }
+pause() { tty_sane; printf '\nDevam etmek icin Enter tusuna basin...'; read -r _x; }
+confirm_yes() { tty_sane; printf '%s\nOnaylamak icin EVET yazin: ' "$1"; read -r _a; [ "$_a" = "EVET" ]; }
 banner() {
-    printf '\033c' 2>/dev/null
+    if [ -t 1 ]; then
+        printf '\033[2J\033[H\033[?25h' 2>/dev/null
+    fi
     say "=============================================="
     say "        PARDUS RECOVERY - Kurtarma Ortami"
     say "=============================================="
@@ -99,6 +106,7 @@ pick_snapshot() {
         _n=$((_n + 1))
         printf '  %-3s %-16s %-8s %-19s %s\n' "$_n" "$_id" "$_ty" "$_dt" "$_nm"
     done < "$PR_RUN/snaps.tsv"
+    tty_sane
     printf '\nNumara secin (bos = iptal): '
     read -r _sel
     case "$_sel" in ''|*[!0-9]*) return 1 ;; esac
@@ -119,6 +127,7 @@ act_list() {
 act_restore() {
     pick_snapshot || return 0
     _id="$PICKED"
+    tty_sane
     printf 'Saglama toplamlari once dogrulansin mi? [E/h]: '
     read -r _a
     case "$_a" in
@@ -131,6 +140,7 @@ act_restore() {
     esac
     _wh=no
     if [ "$(pr_meta_get "$PR_STORE/snapshots/$_id" WITH_HOME)" = yes ]; then
+        tty_sane
         printf 'Bu nokta /home icerigini de iceriyor. /home da geri yuklensin mi? [e/H]: '
         read -r _a
         case "$_a" in e|E) _wh=yes ;; esac
@@ -182,6 +192,10 @@ env_umount_all_target_only() {
 }
 
 env_main() {
+    if [ -t 0 ] && command -v stty >/dev/null 2>&1; then
+        stty sane 2>/dev/null || true
+    fi
+    tty_sane
     banner
     say "Kurtarma bolumu araniyor..."
     if ! env_wait_store; then
@@ -192,6 +206,7 @@ env_main() {
     pr_store_mount || { sh; return; }
     env_mount_target || say "UYARI: Kok dosya sistemi baglanamadi; yalniz sinirli islemler kullanilabilir."
     while :; do
+        tty_sane
         banner
         if [ "$TARGET_OK" = 1 ]; then say "Hedef sistem: $ROOT_DEV (baglandi)"; else say "Hedef sistem: BAGLANAMADI"; fi
         say ""
@@ -204,6 +219,7 @@ env_main() {
         say "  7) Yeniden baslat"
         say "  8) Kabuk (gelismis)"
         say "  9) Kapat"
+        tty_sane
         printf '\nSeciminiz: '
         read -r _c
         case "$_c" in
@@ -214,7 +230,7 @@ env_main() {
             5) act_verify; pause ;;
             6) act_fsck; pause ;;
             7) env_umount_all; say "Yeniden baslatiliyor..."; reboot -f ;;
-            8) say "Cikmak icin 'exit'."; sh ;;
+            8) say "Cikmak icin 'exit'."; sh; tty_sane ;;
             9) env_umount_all; say "Kapatiliyor..."; poweroff -f ;;
         esac
     done
